@@ -7,20 +7,32 @@ import numpy as np
 import pytest
 from absl.testing import parameterized
 
+from keras.src import backend
 from keras.src import layers
 from keras.src import models
 from keras.src import ops
 from keras.src import saving
 from keras.src import testing
+from keras.src.quantizers import kernels
+from keras.src.quantizers.capture import calibration_scope
 from keras.src.quantizers.geometry import ContractionView
 from keras.src.quantizers.geometry import KernelAxes
 from keras.src.quantizers.geometry import ProjectionGeometry
+from keras.src.quantizers.kernels_test import _numpy
+from keras.src.quantizers.kernels_test_utils import route_tables
 from keras.src.quantizers.quantization_test_utils import assert_calibrated
 from keras.src.quantizers.quantization_test_utils import assert_float
 from keras.src.quantizers.quantization_test_utils import calibrate_layer
 from keras.src.quantizers.quantization_test_utils import calibration_config
 from keras.src.quantizers.quantization_test_utils import calibration_statistic
 from keras.src.testing.test_utils import named_product
+
+if backend.backend() == "jax":
+    import jax
+elif backend.backend() == "tensorflow":
+    import tensorflow as tf
+elif backend.backend() == "torch":
+    import torch
 
 MODES = ["gptq", "awq"]
 
@@ -912,3 +924,168 @@ class CalibrationLoRATest(testing.TestCase):
         self.assertFalse(hasattr(layer, "_kernel"))
         self.assertLen(layer.trainable_weights, 3)
         self.assertLen(layer.non_trainable_weights, 4 if mode == "gptq" else 5)
+
+
+# name -> (equation, or `None` for `Dense`; output shape or units; inputs).
+# Each equation is reshape-compatible, so a forced route serves it. A
+# `_lora` case also has a bias, an activation and LoRA.
+ROUTED = {
+    "dense": (None, 24, (3, 128)),
+    "dense_lora": (None, 24, (2, 3, 128)),
+    "qkv_dnh_lora": ("btd,dnh->btnh", (None, 2, 8), (2, 3, 128)),
+    "query_ndh": ("btd,ndh->btnh", (None, 2, 8), (2, 3, 128)),
+    "output_nhd": ("btnh,nhd->btd", (None, 24), (2, 3, 2, 64)),
+}
+# name -> (mode, group size, activation order).
+ROUTED_MODES = {
+    "gptq": ("gptq", 64, False),
+    "gptq_per_channel": ("gptq", -1, False),
+    "gptq_act_order": ("gptq", 64, True),
+    "awq": ("awq", 64, False),
+}
+
+
+def _routed_layer(case, mode, dtype="float32"):
+    """A layer of `case` calibrated in `mode`, and inputs for it."""
+    equation, output, input_shape = ROUTED[case]
+    extras = case.endswith("_lora")
+    activation = "relu" if extras else None
+    if equation is None:
+        layer = layers.Dense(
+            output, activation=activation, use_bias=extras, dtype=dtype
+        )
+    else:
+        layer = layers.EinsumDense(
+            equation,
+            output,
+            activation=activation,
+            bias_axes=equation[-1] if extras else None,
+            dtype=dtype,
+        )
+    layer.build(input_shape)
+    rng = np.random.default_rng(0)
+    layer.kernel.assign(rng.standard_normal(layer.kernel.shape) * 0.1)
+    if extras:
+        layer.bias.assign(rng.standard_normal(layer.bias.shape))
+    mode, group_size, activation_order = ROUTED_MODES[mode]
+    kwargs = {"activation_order": True} if activation_order else {}
+    x = rng.standard_normal((16,) + input_shape[1:]).astype("float32")
+    _calibrate(layer, mode, x, group_size=group_size, **kwargs)
+    if extras:
+        layer.enable_lora(2)
+        _set_adapter(layer, rng, scale=0.1)
+    return layer, x[: input_shape[0]]
+
+
+def _vjp(layer, x, upstream, compiled):
+    """The outputs of `layer` at `x`, and the input gradient for the output
+    gradient `upstream`, eagerly or compiled."""
+    if backend.backend() == "jax":
+
+        def vjp(v, u):
+            y, pullback = jax.vjp(layer, v)
+            return y, pullback(ops.cast(u, y.dtype))[0]
+
+        y, grad = jax.jit(vjp)(x, upstream) if compiled else vjp(x, upstream)
+        return _numpy(y), _numpy(grad)
+    if backend.backend() == "torch":
+        call = layer
+        if compiled:
+            torch._dynamo.reset()
+            call = torch.compile(lambda v: layer(v), backend="aot_eager")
+        v = torch.tensor(x, requires_grad=True)
+        y = call(v)
+        y.backward(ops.cast(upstream, y.dtype))
+        return _numpy(y.detach()), _numpy(v.grad)
+
+    def vjp(v, u):
+        with tf.GradientTape() as tape:
+            tape.watch(v)
+            y = layer(v)
+        return y, tape.gradient(y, v, output_gradients=ops.cast(u, y.dtype))
+
+    if compiled:
+        vjp = tf.function(vjp, jit_compile=True)
+    y, grad = vjp(tf.constant(x), tf.constant(upstream))
+    return _numpy(y), _numpy(grad)
+
+
+class CalibrationRouteTest(testing.TestCase):
+    """GPTQ and AWQ through a route.
+
+    `force_route("reference_wrapped")` (from `kernels_test_utils`) runs the
+    reference path as a route, inside the custom gradient, and `"matrix"`
+    (from `route_tables`) contracts the `(M, K)` inputs with the stored
+    matrix. `kernels_test.py` runs each route of the process on GPTQ and
+    AWQ.
+    """
+
+    @parameterized.named_parameters(
+        named_product(
+            case=sorted(ROUTED), mode=sorted(ROUTED_MODES), dtype=["float32"]
+        )
+        + named_product(
+            case=sorted(ROUTED), mode=MODES, dtype=["mixed_bfloat16"]
+        )
+    )
+    @pytest.mark.skipif(
+        backend.backend() == "numpy", reason="NumPy has no gradients."
+    )
+    def test_routes_match_the_reference_path(self, case, mode, dtype):
+        """The reference path and a route run inside the same custom
+        gradient, and a route replaces the forward only. So the wrapped
+        reference gives the outputs and the input gradient of the
+        reference path bit for bit, and `"matrix"` its input gradient."""
+        layer, x = _routed_layer(case, mode, dtype)
+        rng = np.random.default_rng(1)
+        upstream = rng.standard_normal(_numpy(layer(x)).shape)
+        upstream = upstream.astype("float32")
+        for compiled in (False, True):
+            with kernels.policy("off"):
+                y, expected = _vjp(layer, x, upstream, compiled)
+            kernels.route_counts.clear()
+            with kernels.force_route("reference_wrapped"):
+                outputs, gradient = _vjp(layer, x, upstream, compiled)
+            if not compiled:
+                counts = dict(kernels.route_counts)
+                self.assertEqual(counts, {"reference_wrapped": 1})
+            self.assertAllEqual(outputs, y)
+            self.assertAllEqual(gradient, expected)
+            with route_tables(), kernels.force_route("matrix"):
+                _, routed = _vjp(layer, x, upstream, compiled)
+            self.assertAllEqual(routed, expected)
+
+    @parameterized.named_parameters(named_product(mode=MODES))
+    def test_calibration_capture_runs_once_per_call(self, mode):
+        layer, x = _routed_layer("dense", mode)
+        seen = []
+        with route_tables(), calibration_scope({layer: seen.append}):
+            for scope in (
+                kernels.policy("off"),
+                kernels.policy("auto"),
+                kernels.force_route("reference_wrapped"),
+                kernels.force_route("matrix"),
+            ):
+                with scope:
+                    layer(x)
+        self.assertLen(seen, 4)
+        for inputs in seen:
+            self.assertAllEqual(_numpy(inputs), x)
+
+    @parameterized.named_parameters(
+        ("two_bit", "dense", 2),
+        ("three_bit", "dense", 3),
+        ("eight_bit", "dense", 8),
+        ("batch_axis", "batched", 4),
+    )
+    def test_refusals_run_the_reference_path(self, kind, bits):
+        """Codes that do not pack two per byte and a batch axis keep the
+        reference path under a forced route."""
+        layer, x = _make_layer(kind, np.random.default_rng(0))
+        _calibrate(layer, "gptq", x, weight_bits=bits, group_size=4)
+        with kernels.policy("off"):
+            expected = _numpy(layer(x))
+        kernels.route_counts.clear()
+        with kernels.force_route("reference_wrapped"):
+            self.assertAllEqual(_numpy(layer(x)), expected)
+        self.assertEqual(dict(kernels.route_counts), {"reference": 1})
