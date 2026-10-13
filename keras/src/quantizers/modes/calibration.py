@@ -8,6 +8,12 @@ scales that the quantized weight divides out. `GPTQStrategy` and
 `AWQStrategy`, at the end of this module, declare these differences as
 class attributes.
 
+The forward pass calls `contract_quantized`, as int4 does, which runs a
+route in place of the dequantize and the contraction when
+`kernels.select_route` selects one. The route and the reference path
+both run inside `contract_with_float_kernel_gradient`, whose backward
+takes the input gradient from `geometry.contract_grad`.
+
 A LoRA update trains against the dequantized weight, as it does for int8
 and int4: the forward pass adds it to the contraction, the calibrators
 quantize the base kernel so the update stays a separate term, and a
@@ -28,6 +34,10 @@ from keras.src.quantizers.gptq import GPTQCalibrator
 from keras.src.quantizers.gptq_config import GPTQConfig
 from keras.src.quantizers.modes.common import add_group_index
 from keras.src.quantizers.modes.common import apply_bias_activation
+from keras.src.quantizers.modes.common import contract_quantized
+from keras.src.quantizers.modes.common import (
+    contract_with_float_kernel_gradient,
+)
 from keras.src.quantizers.quantized_weight import Int2Quads
 from keras.src.quantizers.quantized_weight import Int4Pairs
 from keras.src.quantizers.quantized_weight import NoPack
@@ -399,23 +409,16 @@ class CalibrationStrategy(QuantizationStrategy):
         geometry = self.require_geometry(layer)
         view = self.quantized_weight(layer)
 
-        @ops.custom_gradient
-        def contract_with_inputs_gradient(inputs, *tensors):
-            quantized_weight = view.with_tensors(tensors)
-
-            def grad_fn(*args, upstream=None):
-                if upstream is None:
-                    (upstream,) = args
-                float_kernel = quantized_weight.dequantize(layer.compute_dtype)
-                inputs_grad = geometry.contract_grad(upstream, float_kernel)
-                return (inputs_grad,) + (None,) * len(tensors)
-
+        def contract_dequantized(inputs, quantized_weight):
             float_kernel = quantized_weight.dequantize(layer.compute_dtype)
-            return geometry.contract(inputs, float_kernel), grad_fn
+            return geometry.contract(inputs, float_kernel)
 
-        # Read inside the autocast scope: on TensorFlow eager the gradient
-        # runs after it, and the scale variable would then read float32.
-        y = contract_with_inputs_gradient(inputs, *view.read_tensors())
+        def reference(inputs, quantized_weight):
+            return contract_with_float_kernel_gradient(
+                layer, geometry, quantized_weight, inputs, contract_dequantized
+            )
+
+        y = contract_quantized(layer, geometry, view, inputs, reference)
         y = geometry.add_lora_delta(inputs, y)
         return apply_bias_activation(layer, y)
 
