@@ -4,6 +4,7 @@ from keras.src.backend.torch.ops import linalg
 from keras.src.backend.torch.ops import math
 from keras.src.backend.torch.ops import nn
 from keras.src.backend.torch.ops import numpy
+from keras.src.backend.torch.ops import quantized
 from keras.src.backend.torch.ops.core import associative_scan
 from keras.src.backend.torch.ops.core import cast
 from keras.src.backend.torch.ops.core import cond
