@@ -203,6 +203,15 @@ def _store(layer):
     return {key: _numpy(value) for key, value in store.items()}
 
 
+def _assert_same_store(test, store, expected):
+    """`store` holds the keys, dtypes, shapes and bytes of `expected`."""
+    test.assertEqual(list(store), list(expected))
+    for key, value in expected.items():
+        test.assertEqual(store[key].dtype, value.dtype, key)
+        test.assertEqual(store[key].shape, value.shape, key)
+        test.assertEqual(store[key].tobytes(), value.tobytes(), key)
+
+
 def _variable_table(layer):
     return sorted(
         (v.name, tuple(v.shape), standardize_dtype(v.dtype))
@@ -450,6 +459,33 @@ class QuantizationConformanceTest(testing.TestCase):
             layer.enable_lora(2)
         self.assertFalse(layer.lora_enabled)
         self._assert_unchanged(layer, before)
+
+    @parameterized.named_parameters(LORA_PAIRS)
+    def test_lora_save_is_a_fixed_point(self, mode_name, kind):
+        case = MODES[mode_name]
+        layer = build_layer(kind)
+        _quantize(layer, case, layer_inputs(kind, np.random.default_rng(0)))
+
+        def assert_fixed_point(expected):
+            # A load leaves a zero update, so a save, a load into a layer
+            # with LoRA and a save again give the same store.
+            store = expected
+            for _ in range(3):
+                reloaded = policy_built(layer)
+                reloaded.enable_lora(2)
+                reloaded.load_own_variables(store)
+                store = _store(reloaded)
+                _assert_same_store(self, store, expected)
+
+        # A zero update saves the stored values.
+        expected = _store(layer)
+        layer.enable_lora(2)
+        _assert_same_store(self, _store(layer), expected)
+        assert_fixed_point(expected)
+
+        # The first save of a nonzero update merges it.
+        _set_lora_factors(layer, LAYERS[kind].weight_name, scale=0.3)
+        assert_fixed_point(_store(layer))
 
     @parameterized.named_parameters(REFUSED)
     def test_unsupported_pair_is_refused_before_any_change(
