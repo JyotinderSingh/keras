@@ -80,6 +80,7 @@ class TernaryStrategy(QuantizationStrategy):
             layout=TernaryTrits(axis=-1, orig_len=shape[-1]),
             scheme=_TERNARY_SCHEME,
             shape=shape,
+            scale_axes=(),
         )
 
     def quantized_weight(self, layer):
