@@ -216,7 +216,7 @@ class ExportOpenVINOTest(testing.TestCase):
     def test_model_with_multiple_inputs(self):
         class TwoInputsModel(models.Model):
             def call(self, x, y):
-                return x + y
+                return x - y
 
             def build(self, y_shape, x_shape):
                 self.built = True
@@ -246,4 +246,10 @@ class ExportOpenVINOTest(testing.TestCase):
         self.assertAllClose(ov_output, ref_output, atol=1e-3, rtol=1e-3)
         larger_input_x = np.concatenate([ref_input_x, ref_input_x], axis=0)
         larger_input_y = np.concatenate([ref_input_y, ref_input_y], axis=0)
-        compiled_model([larger_input_x, larger_input_y])
+        larger_ref_output = model(larger_input_x, larger_input_y)
+        larger_ov_output = compiled_model([larger_input_x, larger_input_y])[
+            compiled_model.output(0)
+        ]
+        self.assertAllClose(
+            larger_ov_output, larger_ref_output, atol=1e-3, rtol=1e-3
+        )

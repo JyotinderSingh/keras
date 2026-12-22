@@ -76,18 +76,48 @@ def export_openvino(
     elif config.backend() == "torch":
         import torch
 
+        if hasattr(model, "eval"):
+            model.eval()
+        jit = getattr(torch, "jit", None)
+        use_jit = hasattr(jit, "trace")
+        # PyTorch 2.16+ removed torch.jit.trace; use size 2 for dynamic dims
+        # so torch.export does not specialize size-1 dimensions to constants.
+        replace_none_number = 1 if use_jit else 2
         sample_inputs = tree.map_structure(
-            lambda x: convert_spec_to_tensor(x, replace_none_number=1),
+            lambda x: convert_spec_to_tensor(
+                x, replace_none_number=replace_none_number
+            ),
             input_signature,
         )
         sample_inputs = tuple(sample_inputs)
-        if hasattr(model, "eval"):
-            model.eval()
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=torch.jit.TracerWarning)
-            traced = torch.jit.trace(model, sample_inputs)
-            ov_model = ov.convert_model(traced)
-            set_names(ov_model, sample_inputs)
+        if use_jit:
+            with warnings.catch_warnings():
+                if hasattr(jit, "TracerWarning"):
+                    warnings.filterwarnings(
+                        "ignore", category=jit.TracerWarning
+                    )
+                model_to_convert = jit.trace(model, sample_inputs)
+        else:
+            dynamic_shapes = tree.map_structure(
+                lambda x: {
+                    axis: torch.export.Dim.AUTO
+                    for axis, size in enumerate(x.shape)
+                    if size is None
+                },
+                input_signature,
+            )
+            # Keras models use `forward(*args, **kwargs)`, so wrap the
+            # positional-args spec in a 1-tuple for torch.export.
+            # Decompose op aliases (e.g. aten.subtract -> aten.sub) that
+            # OpenVINO's PyTorch FX frontend does not translate directly.
+            model_to_convert = torch.export.export(
+                model,
+                sample_inputs,
+                dynamic_shapes=(tuple(dynamic_shapes),),
+                strict=False,
+            ).run_decompositions()
+        ov_model = ov.convert_model(model_to_convert)
+        set_names(ov_model, sample_inputs)
     else:
         raise NotImplementedError(
             "`export_openvino` is only compatible with OpenVINO, "
