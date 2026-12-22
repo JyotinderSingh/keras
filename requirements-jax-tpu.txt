@@ -5,9 +5,11 @@ tensorflow-cpu
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
 
-# Jax with cuda support.
+# JAX with TPU support.
 --find-links https://storage.googleapis.com/jax-releases/libtpu_releases.html
-jax[tpu]
+# Flax 0.12.12 imports the private pytree registry removed in JAX 0.12.2.
+# Remove the cap once Flax NNX no longer needs it.
+jax[tpu]<0.12.2
 flax
 
 -r requirements-common.txt
